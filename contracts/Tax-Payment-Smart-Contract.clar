@@ -6,6 +6,9 @@
 (define-constant ERR_INVALID_TAX_RATE (err u104))
 (define-constant ERR_PAYMENT_EXPIRED (err u105))
 (define-constant ERR_INSUFFICIENT_BALANCE (err u106))
+(define-constant ERR_INSTALLMENT_NOT_FOUND (err u107))
+(define-constant ERR_INSTALLMENT_ALREADY_PAID (err u108))
+(define-constant ERR_INVALID_INSTALLMENT_PLAN (err u109))
 
 (define-data-var contract-owner principal CONTRACT_OWNER)
 (define-data-var default-tax-rate uint u15)
@@ -42,6 +45,33 @@
 )
 
 (define-data-var payment-counter uint u0)
+(define-data-var installment-counter uint u0)
+
+(define-map installment-plans
+    uint
+    {
+        taxpayer: principal,
+        total-amount: uint,
+        installment-amount: uint,
+        installments-paid: uint,
+        total-installments: uint,
+        next-due-block: uint,
+        frequency-blocks: uint,
+        is-active: bool,
+    }
+)
+
+(define-map installment-payments
+    {
+        plan-id: uint,
+        installment-number: uint,
+    }
+    {
+        amount: uint,
+        payment-block: uint,
+        is-paid: bool,
+    }
+)
 
 (define-read-only (get-contract-owner)
     (var-get contract-owner)
@@ -73,6 +103,20 @@
 
 (define-read-only (get-tax-rate-by-type (tax-type (string-ascii 50)))
     (default-to (var-get default-tax-rate) (map-get? tax-rates tax-type))
+)
+
+(define-read-only (get-installment-plan (plan-id uint))
+    (map-get? installment-plans plan-id)
+)
+
+(define-read-only (get-installment-payment
+        (plan-id uint)
+        (installment-number uint)
+    )
+    (map-get? installment-payments {
+        plan-id: plan-id,
+        installment-number: installment-number,
+    })
 )
 
 (define-read-only (calculate-tax-owed
@@ -351,5 +395,141 @@
             overdue: false,
             penalty-applied: false,
         }
+    )
+)
+
+(define-public (create-installment-plan
+        (total-amount uint)
+        (installment-count uint)
+        (frequency-blocks uint)
+    )
+    (let (
+            (plan-id (+ (var-get installment-counter) u1))
+            (installment-amount (/ total-amount installment-count))
+            (current-block stacks-block-height)
+        )
+        (asserts! (> total-amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (> installment-count u0) ERR_INVALID_INSTALLMENT_PLAN)
+        (asserts! (> frequency-blocks u0) ERR_INVALID_INSTALLMENT_PLAN)
+        (match (map-get? taxpayers tx-sender)
+            taxpayer-data (let ((remaining-balance (- (get tax-owed taxpayer-data) (get amount-paid taxpayer-data))))
+                (asserts! (get is-registered taxpayer-data) ERR_NOT_FOUND)
+                (asserts! (>= remaining-balance total-amount) ERR_INVALID_AMOUNT)
+                (map-set installment-plans plan-id {
+                    taxpayer: tx-sender,
+                    total-amount: total-amount,
+                    installment-amount: installment-amount,
+                    installments-paid: u0,
+                    total-installments: installment-count,
+                    next-due-block: (+ current-block frequency-blocks),
+                    frequency-blocks: frequency-blocks,
+                    is-active: true,
+                })
+                (var-set installment-counter plan-id)
+                (ok plan-id)
+            )
+            ERR_NOT_FOUND
+        )
+    )
+)
+
+(define-public (pay-installment (plan-id uint))
+    (let (
+            (current-block stacks-block-height)
+            (payment-id (+ (var-get payment-counter) u1))
+        )
+        (match (map-get? installment-plans plan-id)
+            plan-data (let (
+                    (next-installment-number (+ (get installments-paid plan-data) u1))
+                    (installment-amount (get installment-amount plan-data))
+                )
+                (asserts! (get is-active plan-data) ERR_INSTALLMENT_NOT_FOUND)
+                (asserts! (is-eq (get taxpayer plan-data) tx-sender)
+                    ERR_UNAUTHORIZED
+                )
+                (asserts!
+                    (<= next-installment-number
+                        (get total-installments plan-data)
+                    )
+                    ERR_INSTALLMENT_ALREADY_PAID
+                )
+                (asserts!
+                    (is-none (map-get? installment-payments {
+                        plan-id: plan-id,
+                        installment-number: next-installment-number,
+                    }))
+                    ERR_INSTALLMENT_ALREADY_PAID
+                )
+                (try! (stx-transfer? installment-amount tx-sender
+                    (as-contract tx-sender)
+                ))
+                (map-set installment-payments {
+                    plan-id: plan-id,
+                    installment-number: next-installment-number,
+                } {
+                    amount: installment-amount,
+                    payment-block: current-block,
+                    is-paid: true,
+                })
+                (map-set tax-payments payment-id {
+                    taxpayer: tx-sender,
+                    amount: installment-amount,
+                    block-height: current-block,
+                    tax-type: "installment",
+                    is-penalty: false,
+                })
+                (var-set payment-counter payment-id)
+                (var-set total-collected
+                    (+ (var-get total-collected) installment-amount)
+                )
+                (let (
+                        (updated-installments-paid (+ (get installments-paid plan-data) u1))
+                        (is-complete (>= updated-installments-paid
+                            (get total-installments plan-data)
+                        ))
+                    )
+                    (map-set installment-plans plan-id
+                        (merge plan-data {
+                            installments-paid: updated-installments-paid,
+                            next-due-block: (if is-complete
+                                u0
+                                (+ current-block (get frequency-blocks plan-data))
+                            ),
+                            is-active: (not is-complete),
+                        })
+                    )
+                    (match (map-get? taxpayers tx-sender)
+                        taxpayer-data (begin
+                            (map-set taxpayers tx-sender
+                                (merge taxpayer-data {
+                                    amount-paid: (+ (get amount-paid taxpayer-data)
+                                        installment-amount
+                                    ),
+                                    last-payment-block: current-block,
+                                })
+                            )
+                            (ok payment-id)
+                        )
+                        ERR_NOT_FOUND
+                    )
+                )
+            )
+            ERR_INSTALLMENT_NOT_FOUND
+        )
+    )
+)
+
+(define-public (cancel-installment-plan (plan-id uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+        (match (map-get? installment-plans plan-id)
+            plan-data (begin
+                (map-set installment-plans plan-id
+                    (merge plan-data { is-active: false })
+                )
+                (ok true)
+            )
+            ERR_INSTALLMENT_NOT_FOUND
+        )
     )
 )
