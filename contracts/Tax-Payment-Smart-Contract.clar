@@ -9,6 +9,10 @@
 (define-constant ERR_INSTALLMENT_NOT_FOUND (err u107))
 (define-constant ERR_INSTALLMENT_ALREADY_PAID (err u108))
 (define-constant ERR_INVALID_INSTALLMENT_PLAN (err u109))
+(define-constant ERR_NO_REFUND_DUE (err u110))
+(define-constant ERR_REFUND_ALREADY_REQUESTED (err u111))
+(define-constant ERR_REFUND_NOT_FOUND (err u112))
+(define-constant ERR_REFUND_NOT_APPROVED (err u113))
 
 (define-data-var contract-owner principal CONTRACT_OWNER)
 (define-data-var default-tax-rate uint u15)
@@ -46,6 +50,7 @@
 
 (define-data-var payment-counter uint u0)
 (define-data-var installment-counter uint u0)
+(define-data-var refund-counter uint u0)
 
 (define-map installment-plans
     uint
@@ -70,6 +75,19 @@
         amount: uint,
         payment-block: uint,
         is-paid: bool,
+    }
+)
+
+(define-map refund-requests
+    uint
+    {
+        taxpayer: principal,
+        refund-amount: uint,
+        request-block: uint,
+        is-approved: bool,
+        is-processed: bool,
+        approval-block: uint,
+        processed-block: uint,
     }
 )
 
@@ -117,6 +135,37 @@
         plan-id: plan-id,
         installment-number: installment-number,
     })
+)
+
+(define-read-only (get-refund-request (refund-id uint))
+    (map-get? refund-requests refund-id)
+)
+
+(define-read-only (calculate-refund-amount (taxpayer principal))
+    (match (map-get? taxpayers taxpayer)
+        taxpayer-data (let (
+                (total-owed (get tax-owed taxpayer-data))
+                (total-paid (get amount-paid taxpayer-data))
+            )
+            (if (> total-paid total-owed)
+                (ok (- total-paid total-owed))
+                (ok u0)
+            )
+        )
+        (ok u0)
+    )
+)
+
+(define-read-only (is-refund-eligible (taxpayer principal))
+    (match (map-get? taxpayers taxpayer)
+        taxpayer-data (let (
+                (total-owed (get tax-owed taxpayer-data))
+                (total-paid (get amount-paid taxpayer-data))
+            )
+            (> total-paid total-owed)
+        )
+        false
+    )
 )
 
 (define-read-only (calculate-tax-owed
@@ -530,6 +579,102 @@
                 (ok true)
             )
             ERR_INSTALLMENT_NOT_FOUND
+        )
+    )
+)
+
+(define-public (request-refund)
+    (let (
+            (refund-id (+ (var-get refund-counter) u1))
+            (current-block stacks-block-height)
+            (refund-amount (unwrap! (calculate-refund-amount tx-sender) ERR_INVALID_AMOUNT))
+        )
+        (asserts! (> refund-amount u0) ERR_NO_REFUND_DUE)
+        (asserts! (is-refund-eligible tx-sender) ERR_NO_REFUND_DUE)
+        (match (map-get? taxpayers tx-sender)
+            taxpayer-data (begin
+                (asserts! (get is-registered taxpayer-data) ERR_NOT_FOUND)
+                (map-set refund-requests refund-id {
+                    taxpayer: tx-sender,
+                    refund-amount: refund-amount,
+                    request-block: current-block,
+                    is-approved: false,
+                    is-processed: false,
+                    approval-block: u0,
+                    processed-block: u0,
+                })
+                (var-set refund-counter refund-id)
+                (ok refund-id)
+            )
+            ERR_NOT_FOUND
+        )
+    )
+)
+
+(define-public (approve-refund (refund-id uint))
+    (let ((current-block stacks-block-height))
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+        (match (map-get? refund-requests refund-id)
+            refund-data (begin
+                (asserts! (not (get is-approved refund-data))
+                    ERR_REFUND_ALREADY_REQUESTED
+                )
+                (asserts! (not (get is-processed refund-data))
+                    ERR_REFUND_ALREADY_REQUESTED
+                )
+                (map-set refund-requests refund-id
+                    (merge refund-data {
+                        is-approved: true,
+                        approval-block: current-block,
+                    })
+                )
+                (ok true)
+            )
+            ERR_REFUND_NOT_FOUND
+        )
+    )
+)
+
+(define-public (process-refund (refund-id uint))
+    (let ((current-block stacks-block-height))
+        (match (map-get? refund-requests refund-id)
+            refund-data (let (
+                    (taxpayer (get taxpayer refund-data))
+                    (refund-amount (get refund-amount refund-data))
+                )
+                (asserts! (get is-approved refund-data) ERR_REFUND_NOT_APPROVED)
+                (asserts! (not (get is-processed refund-data))
+                    ERR_REFUND_ALREADY_REQUESTED
+                )
+                (asserts!
+                    (or
+                        (is-eq tx-sender (var-get contract-owner))
+                        (is-eq tx-sender taxpayer)
+                    )
+                    ERR_UNAUTHORIZED
+                )
+                (asserts!
+                    (<= refund-amount (stx-get-balance (as-contract tx-sender)))
+                    ERR_INSUFFICIENT_BALANCE
+                )
+                (try! (as-contract (stx-transfer? refund-amount tx-sender taxpayer)))
+                (map-set refund-requests refund-id
+                    (merge refund-data {
+                        is-processed: true,
+                        processed-block: current-block,
+                    })
+                )
+                (match (map-get? taxpayers taxpayer)
+                    taxpayer-data (begin
+                        (map-set taxpayers taxpayer
+                            (merge taxpayer-data { amount-paid: (- (get amount-paid taxpayer-data) refund-amount) })
+                        )
+                        (ok refund-id)
+                    )
+                    ERR_NOT_FOUND
+                )
+            )
+            ERR_REFUND_NOT_FOUND
         )
     )
 )
