@@ -235,7 +235,8 @@
     (let (
             (audit-id (+ (var-get audit-counter) u1))
             (current-block stacks-block-height)
-            (tx-hash (unwrap-panic (get-stacks-block-info? id-header-hash current-block)))
+            (tx-hash (default-to 0x00000000000000000000000000000000000000000000000000000000000000 
+                (get-stacks-block-info? id-header-hash current-block)))
         )
         (asserts! (var-get audit-enabled) (ok audit-id))
         (asserts! (<= audit-id (var-get max-audit-entries)) ERR_AUDIT_LOG_FULL)
@@ -245,7 +246,7 @@
             actor: tx-sender,
             target-entity: target-entity,
             block-height: current-block,
-            timestamp: (unwrap-panic (get-stacks-block-info? time current-block)),
+            timestamp: (default-to u0 (get-stacks-block-info? time current-block)),
             action-data: {
                 amount: amount,
                 previous-value: previous-value,
