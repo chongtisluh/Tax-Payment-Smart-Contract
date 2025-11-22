@@ -6,6 +6,7 @@
 (define-constant ERR_INVALID_TAX_RATE (err u104))
 (define-constant ERR_PAYMENT_EXPIRED (err u105))
 (define-constant ERR_INSUFFICIENT_BALANCE (err u106))
+(define-constant ERR_INVALID_REFUND (err u107))
 
 ;; ===========================================
 ;; AUDIT TRAIL SYSTEM - New Feature
@@ -51,6 +52,16 @@
     }
 )
 
+(define-map tax-refunds
+    uint
+    {
+        taxpayer: principal,
+        amount: uint,
+        block-height: uint,
+        reason: (string-ascii 100),
+    }
+)
+
 (define-map tax-rates
     (string-ascii 50)
     uint
@@ -87,6 +98,7 @@
 )
 
 (define-data-var payment-counter uint u0)
+(define-data-var refund-counter uint u0)
 
 ;; ===========================================
 ;; READ-ONLY FUNCTIONS
@@ -118,6 +130,14 @@
 
 (define-read-only (get-payment-info (payment-id uint))
     (map-get? tax-payments payment-id)
+)
+
+(define-read-only (get-refund-info (refund-id uint))
+    (map-get? tax-refunds refund-id)
+)
+
+(define-read-only (get-refund-counter)
+    (var-get refund-counter)
 )
 
 (define-read-only (get-tax-rate-by-type (tax-type (string-ascii 50)))
@@ -235,12 +255,14 @@
     (let (
             (audit-id (+ (var-get audit-counter) u1))
             (current-block stacks-block-height)
-            (tx-hash (default-to 0x00000000000000000000000000000000000000000000000000000000000000 
-                (get-stacks-block-info? id-header-hash current-block)))
+            (tx-hash (default-to
+                0x00000000000000000000000000000000000000000000000000000000000000
+                (get-stacks-block-info? id-header-hash current-block)
+            ))
         )
         (asserts! (var-get audit-enabled) (ok audit-id))
         (asserts! (<= audit-id (var-get max-audit-entries)) ERR_AUDIT_LOG_FULL)
-        
+
         (map-set audit-trail audit-id {
             event-type: event-type,
             actor: tx-sender,
@@ -274,12 +296,7 @@
             requires-approval: requires-approval,
             retention-blocks: retention-blocks,
         })
-        (try! (log-audit-event
-            "EVENT_CATEGORY_CONFIGURED"
-            none
-            none
-            none
-            none
+        (try! (log-audit-event "EVENT_CATEGORY_CONFIGURED" none none none none
             event-type
         ))
         (ok true)
@@ -291,14 +308,19 @@
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
         (let ((old-status (var-get audit-enabled)))
             (var-set audit-enabled enabled)
-            (try! (log-audit-event
-                "AUDIT_SYSTEM_TOGGLED"
-                none
-                none
-                (some (if old-status u1 u0))
-                (some (if enabled u1 u0))
-                (if enabled "Audit system enabled" "Audit system disabled")
-            ))
+            (try! (log-audit-event "AUDIT_SYSTEM_TOGGLED" none none
+                (some (if old-status
+                    u1
+                    u0
+                ))
+                (some (if enabled
+                    u1
+                    u0
+                ))
+                (if enabled
+                    "Audit system enabled"
+                    "Audit system disabled"
+                )))
             (ok enabled)
         )
     )
@@ -324,12 +346,8 @@
             is-registered: true,
             penalty-applied: false,
         })
-        (try! (log-audit-event 
-            "TAXPAYER_REGISTERED" 
-            (some taxpayer) 
-            (some initial-tax-owed) 
-            none 
-            none 
+        (try! (log-audit-event "TAXPAYER_REGISTERED" (some taxpayer)
+            (some initial-tax-owed) none none
             "New taxpayer registered with initial tax liability"
         ))
         (ok true)
@@ -345,13 +363,8 @@
         (asserts! (<= rate u100) ERR_INVALID_TAX_RATE)
         (let ((old-rate (default-to u0 (map-get? tax-rates tax-type))))
             (map-set tax-rates tax-type rate)
-            (try! (log-audit-event
-                "TAX_RATE_UPDATED"
-                none
-                none
-                (some old-rate)
-                (some rate)
-                tax-type
+            (try! (log-audit-event "TAX_RATE_UPDATED" none none (some old-rate)
+                (some rate) tax-type
             ))
             (ok true)
         )
@@ -364,13 +377,8 @@
         (asserts! (<= new-rate u100) ERR_INVALID_TAX_RATE)
         (let ((old-rate (var-get default-tax-rate)))
             (var-set default-tax-rate new-rate)
-            (try! (log-audit-event
-                "SYSTEM_CONFIG_CHANGED"
-                none
-                none
-                (some old-rate)
-                (some new-rate)
-                "Default tax rate updated"
+            (try! (log-audit-event "SYSTEM_CONFIG_CHANGED" none none (some old-rate)
+                (some new-rate) "Default tax rate updated"
             ))
             (ok true)
         )
@@ -382,12 +390,8 @@
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
         (let ((old-deadline (var-get payment-deadline)))
             (var-set payment-deadline new-deadline)
-            (try! (log-audit-event
-                "SYSTEM_CONFIG_CHANGED"
-                none
-                none
-                (some old-deadline)
-                (some new-deadline)
+            (try! (log-audit-event "SYSTEM_CONFIG_CHANGED" none none
+                (some old-deadline) (some new-deadline)
                 "Payment deadline updated"
             ))
             (ok true)
@@ -401,13 +405,8 @@
         (asserts! (<= new-rate u50) ERR_INVALID_TAX_RATE)
         (let ((old-rate (var-get penalty-rate)))
             (var-set penalty-rate new-rate)
-            (try! (log-audit-event
-                "SYSTEM_CONFIG_CHANGED"
-                none
-                none
-                (some old-rate)
-                (some new-rate)
-                "Penalty rate updated"
+            (try! (log-audit-event "SYSTEM_CONFIG_CHANGED" none none (some old-rate)
+                (some new-rate) "Penalty rate updated"
             ))
             (ok true)
         )
@@ -448,11 +447,8 @@
                 })
                 (var-set payment-counter payment-id)
                 (var-set total-collected (+ (var-get total-collected) amount))
-                (try! (log-audit-event
-                    "TAX_PAYMENT_MADE"
-                    (some tx-sender)
-                    (some amount)
-                    (some (get amount-paid taxpayer-data))
+                (try! (log-audit-event "TAX_PAYMENT_MADE" (some tx-sender)
+                    (some amount) (some (get amount-paid taxpayer-data))
                     (some new-amount-paid)
                     "Tax payment processed successfully"
                 ))
@@ -493,12 +489,8 @@
                 (var-set total-collected
                     (+ (var-get total-collected) penalty-amount)
                 )
-                (try! (log-audit-event
-                    "PENALTY_APPLIED"
-                    (some tx-sender)
-                    (some penalty-amount)
-                    none
-                    none
+                (try! (log-audit-event "PENALTY_APPLIED" (some tx-sender)
+                    (some penalty-amount) none none
                     "Penalty payment processed"
                 ))
                 (ok payment-id)
@@ -524,9 +516,7 @@
                         penalty-applied: true,
                     })
                 )
-                (try! (log-audit-event
-                    "PENALTY_APPLIED"
-                    (some taxpayer)
+                (try! (log-audit-event "PENALTY_APPLIED" (some taxpayer)
                     (some penalty-amount)
                     (some (get tax-owed taxpayer-data))
                     (some updated-tax-owed)
@@ -549,15 +539,52 @@
         (asserts! (<= amount (stx-get-balance (as-contract tx-sender)))
             ERR_INSUFFICIENT_BALANCE
         )
-        (try! (log-audit-event
-            "FUNDS_WITHDRAWN"
-            (some recipient)
-            (some amount)
-            none
-            none
-            "Contract funds withdrawn by owner"
+        (try! (log-audit-event "FUNDS_WITHDRAWN" (some recipient) (some amount) none
+            none "Contract funds withdrawn by owner"
         ))
         (as-contract (stx-transfer? amount tx-sender recipient))
+    )
+)
+
+(define-public (process-refund
+        (taxpayer principal)
+        (amount uint)
+        (reason (string-ascii 100))
+    )
+    (let (
+            (current-block stacks-block-height)
+            (refund-id (+ (var-get refund-counter) u1))
+        )
+        (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (<= amount (stx-get-balance (as-contract tx-sender)))
+            ERR_INSUFFICIENT_BALANCE
+        )
+        (match (map-get? taxpayers taxpayer)
+            taxpayer-data (begin
+                (asserts! (get is-registered taxpayer-data) ERR_NOT_FOUND)
+                (let ((paid (get amount-paid taxpayer-data)))
+                    (asserts! (>= paid amount) ERR_INVALID_REFUND)
+                    (map-set taxpayers taxpayer
+                        (merge taxpayer-data { amount-paid: (- paid amount) })
+                    )
+                    (var-set total-collected (- (var-get total-collected) amount))
+                    (map-set tax-refunds refund-id {
+                        taxpayer: taxpayer,
+                        amount: amount,
+                        block-height: current-block,
+                        reason: reason,
+                    })
+                    (var-set refund-counter refund-id)
+                    (try! (log-audit-event "TAX_REFUND_ISSUED" (some taxpayer)
+                        (some amount) (some paid) (some (- paid amount))
+                        reason
+                    ))
+                    (as-contract (stx-transfer? amount tx-sender taxpayer))
+                )
+            )
+            ERR_NOT_FOUND
+        )
     )
 )
 
@@ -574,12 +601,8 @@
                     (map-set taxpayers taxpayer
                         (merge taxpayer-data { tax-owed: new-amount })
                     )
-                    (try! (log-audit-event
-                        "TAX_LIABILITY_ADJUSTED"
-                        (some taxpayer)
-                        none
-                        (some old-amount)
-                        (some new-amount)
+                    (try! (log-audit-event "TAX_LIABILITY_ADJUSTED" (some taxpayer)
+                        none (some old-amount) (some new-amount)
                         "Tax liability manually adjusted by administrator"
                     ))
                     (ok true)
@@ -595,13 +618,8 @@
         (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
         (let ((old-owner (var-get contract-owner)))
             (var-set contract-owner new-owner)
-            (try! (log-audit-event
-                "OWNERSHIP_TRANSFERRED"
-                (some new-owner)
-                none
-                none
-                none
-                "Contract ownership transferred"
+            (try! (log-audit-event "OWNERSHIP_TRANSFERRED" (some new-owner) none none
+                none "Contract ownership transferred"
             ))
             (ok true)
         )
@@ -609,11 +627,48 @@
 )
 
 ;; Initialize default event categories
-(map-set event-categories "TAXPAYER_REGISTERED" { is-critical: true, requires-approval: false, retention-blocks: u262800 })
-(map-set event-categories "TAX_PAYMENT_MADE" { is-critical: true, requires-approval: false, retention-blocks: u262800 })
-(map-set event-categories "PENALTY_APPLIED" { is-critical: true, requires-approval: false, retention-blocks: u525600 })
-(map-set event-categories "FUNDS_WITHDRAWN" { is-critical: true, requires-approval: true, retention-blocks: u525600 })
-(map-set event-categories "OWNERSHIP_TRANSFERRED" { is-critical: true, requires-approval: true, retention-blocks: u1051200 })
-(map-set event-categories "TAX_RATE_UPDATED" { is-critical: false, requires-approval: false, retention-blocks: u262800 })
-(map-set event-categories "SYSTEM_CONFIG_CHANGED" { is-critical: false, requires-approval: false, retention-blocks: u131400 })
-(map-set event-categories "TAX_LIABILITY_ADJUSTED" { is-critical: true, requires-approval: false, retention-blocks: u525600 })
+(map-set event-categories "TAXPAYER_REGISTERED" {
+    is-critical: true,
+    requires-approval: false,
+    retention-blocks: u262800,
+})
+(map-set event-categories "TAX_PAYMENT_MADE" {
+    is-critical: true,
+    requires-approval: false,
+    retention-blocks: u262800,
+})
+(map-set event-categories "PENALTY_APPLIED" {
+    is-critical: true,
+    requires-approval: false,
+    retention-blocks: u525600,
+})
+(map-set event-categories "FUNDS_WITHDRAWN" {
+    is-critical: true,
+    requires-approval: true,
+    retention-blocks: u525600,
+})
+(map-set event-categories "OWNERSHIP_TRANSFERRED" {
+    is-critical: true,
+    requires-approval: true,
+    retention-blocks: u1051200,
+})
+(map-set event-categories "TAX_RATE_UPDATED" {
+    is-critical: false,
+    requires-approval: false,
+    retention-blocks: u262800,
+})
+(map-set event-categories "SYSTEM_CONFIG_CHANGED" {
+    is-critical: false,
+    requires-approval: false,
+    retention-blocks: u131400,
+})
+(map-set event-categories "TAX_LIABILITY_ADJUSTED" {
+    is-critical: true,
+    requires-approval: false,
+    retention-blocks: u525600,
+})
+(map-set event-categories "TAX_REFUND_ISSUED" {
+    is-critical: true,
+    requires-approval: true,
+    retention-blocks: u262800,
+})
